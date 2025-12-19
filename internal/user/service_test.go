@@ -12,6 +12,8 @@ type fakeRepo struct {
 		u    User
 		hash string
 	}
+	usersByID map[int64]*User
+	nextID    int64
 	createErr error
 	getErr    error
 }
@@ -25,12 +27,15 @@ func (f *fakeRepo) Create(ctx context.Context, u *User, passwordHash string) err
 			u    User
 			hash string
 		})
+		f.usersByID = make(map[int64]*User)
 	}
-	u.ID = int64(len(f.usersByEmail) + 1)
+	f.nextID++
+	u.ID = f.nextID
 	f.usersByEmail[u.Email] = struct {
 		u    User
 		hash string
 	}{u: *u, hash: passwordHash}
+	f.usersByID[u.ID] = u
 	return nil
 }
 
@@ -46,6 +51,57 @@ func (f *fakeRepo) GetByEmail(ctx context.Context, email string) (*User, string,
 		return nil, "", apperr.New(apperr.CodeNotFound, "not found")
 	}
 	return &entry.u, entry.hash, nil
+}
+
+func (f *fakeRepo) GetByID(ctx context.Context, id int64) (*User, error) {
+	if f.usersByID == nil {
+		return nil, apperr.New(apperr.CodeNotFound, "not found")
+	}
+	u, ok := f.usersByID[id]
+	if !ok {
+		return nil, apperr.New(apperr.CodeNotFound, "not found")
+	}
+	return u, nil
+}
+
+func (f *fakeRepo) GetByIDWithHash(ctx context.Context, id int64) (*User, string, error) {
+	if f.usersByID == nil {
+		return nil, "", apperr.New(apperr.CodeNotFound, "not found")
+	}
+	u, ok := f.usersByID[id]
+	if !ok {
+		return nil, "", apperr.New(apperr.CodeNotFound, "not found")
+	}
+	entry, _ := f.usersByEmail[u.Email]
+	return u, entry.hash, nil
+}
+
+func (f *fakeRepo) Update(ctx context.Context, id int64, name, email string) error {
+	if f.usersByID == nil {
+		return apperr.New(apperr.CodeNotFound, "not found")
+	}
+	u, ok := f.usersByID[id]
+	if !ok {
+		return apperr.New(apperr.CodeNotFound, "not found")
+	}
+	u.Name = name
+	u.Email = email
+	return nil
+}
+
+func (f *fakeRepo) UpdatePassword(ctx context.Context, id int64, passwordHash string) error {
+	if f.usersByID == nil {
+		return apperr.New(apperr.CodeNotFound, "not found")
+	}
+	u, ok := f.usersByID[id]
+	if !ok {
+		return apperr.New(apperr.CodeNotFound, "not found")
+	}
+	if entry, ok := f.usersByEmail[u.Email]; ok {
+		entry.hash = passwordHash
+		f.usersByEmail[u.Email] = entry
+	}
+	return nil
 }
 
 func TestRegister_InvalidInput(t *testing.T) {
@@ -74,8 +130,8 @@ func TestRegister_Success(t *testing.T) {
 
 func TestLogin_InvalidPassword(t *testing.T) {
 	fr := &fakeRepo{}
-	svc := NewService(fr, func(userID int64) (string, error) {
-		return "token", nil
+	svc := NewService(fr, func(ctx context.Context, userID int64, role string) (string, string, error) {
+		return "access_token", "refresh_token", nil
 	})
 
 	// create user
@@ -83,7 +139,7 @@ func TestLogin_InvalidPassword(t *testing.T) {
 		t.Fatalf("register error: %v", err)
 	}
 
-	if _, _, err := svc.Login(context.Background(), "test@example.com", "wrong"); err == nil {
+	if _, _, _, err := svc.Login(context.Background(), "test@example.com", "wrong"); err == nil {
 		t.Fatalf("expected error for wrong password, got nil")
 	}
 }

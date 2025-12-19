@@ -12,6 +12,9 @@ import (
 type CoreRepository interface {
 	List(ctx context.Context, opts ListOptions) ([]Book, error)
 	GetByID(ctx context.Context, id int64) (*Book, error)
+	Create(ctx context.Context, b *Book) error
+	Update(ctx context.Context, b *Book) error
+	Delete(ctx context.Context, id int64) error
 }
 
 type DetailRepository interface {
@@ -47,9 +50,11 @@ func (r *postgresRepo) List(ctx context.Context, opts ListOptions) ([]Book, erro
 	argIdx := 1
 
 	if opts.Query != "" {
-		query += fmt.Sprintf(" AND to_tsvector('simple', title) @@ plainto_tsquery('simple', $%d)", argIdx)
-		args = append(args, opts.Query)
-		argIdx++
+		// Full-text search trên cả title và author
+		query += fmt.Sprintf(" AND (to_tsvector('simple', title || ' ' || author) @@ plainto_tsquery('simple', $%d) OR title ILIKE $%d OR author ILIKE $%d)", argIdx, argIdx+1, argIdx+2)
+		searchPattern := "%" + opts.Query + "%"
+		args = append(args, opts.Query, searchPattern, searchPattern)
+		argIdx += 3
 	}
 	if opts.MinPrice > 0 {
 		query += fmt.Sprintf(" AND price >= $%d", argIdx)
@@ -105,6 +110,29 @@ func (r *postgresRepo) GetByID(ctx context.Context, id int64) (*Book, error) {
 		return nil, err
 	}
 	return &b, nil
+}
+
+func (r *postgresRepo) Create(ctx context.Context, b *Book) error {
+	return r.db.QueryRow(ctx, `
+		INSERT INTO books (title, author, price, stock, created_at)
+		VALUES ($1, $2, $3, $4, NOW())
+		RETURNING id, created_at
+	`, b.Title, b.Author, b.Price, b.Stock).
+		Scan(&b.ID, &b.CreatedAt)
+}
+
+func (r *postgresRepo) Update(ctx context.Context, b *Book) error {
+	_, err := r.db.Exec(ctx, `
+		UPDATE books
+		SET title = $1, author = $2, price = $3, stock = $4
+		WHERE id = $5
+	`, b.Title, b.Author, b.Price, b.Stock, b.ID)
+	return err
+}
+
+func (r *postgresRepo) Delete(ctx context.Context, id int64) error {
+	_, err := r.db.Exec(ctx, `DELETE FROM books WHERE id = $1`, id)
+	return err
 }
 
 type mongoDetailRepo struct {

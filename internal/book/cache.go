@@ -12,6 +12,7 @@ import (
 type Cache interface {
 	GetByID(ctx context.Context, id int64) (*BookWithDetail, error)
 	SetByID(ctx context.Context, b *BookWithDetail) error
+	DeleteByID(ctx context.Context, id int64) error
 }
 
 type redisCache struct {
@@ -47,6 +48,10 @@ func (c *redisCache) SetByID(ctx context.Context, b *BookWithDetail) error {
 		return err
 	}
 	return c.client.Set(ctx, c.key(b.ID), data, 10*time.Minute).Err()
+}
+
+func (c *redisCache) DeleteByID(ctx context.Context, id int64) error {
+	return c.client.Del(ctx, c.key(id)).Err()
 }
 
 

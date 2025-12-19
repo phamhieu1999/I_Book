@@ -17,19 +17,28 @@ import (
 	"project1/internal/infra/mongo"
 	"project1/internal/infra/postgres"
 	"project1/internal/infra/redis"
+	"project1/internal/inventory"
 	"project1/internal/logger"
+	"project1/internal/analytics"
+	"project1/internal/coupon"
+	"project1/internal/notification"
 	"project1/internal/order"
+	"project1/internal/payment"
 	"project1/internal/ratelimit"
 	"project1/internal/review"
 	"project1/internal/user"
 	"project1/internal/wishlist"
+	"project1/internal/job"
 )
 
 func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	cfg := config.Load()
+	cfg, err := config.LoadAndValidate()
+	if err != nil {
+		log.Fatalf("failed to load config: %v", err)
+	}
 
 	appLogger, err := logger.New(os.Getenv("APP_ENV"))
 	if err != nil {
@@ -43,7 +52,10 @@ func main() {
 	}
 	defer pgPool.Close()
 
-	mongoClient, err := mongo.NewClient(ctx, cfg.Mongo)
+	mongoClient, err := mongo.NewClient(ctx, mongo.Config{
+		URI:      cfg.Mongo.URI,
+		Database: cfg.Mongo.Database,
+	})
 	if err != nil {
 		log.Fatalf("failed to init mongo: %v", err)
 	}
@@ -52,7 +64,11 @@ func main() {
 	}()
 	mongoDB := mongoClient.Database(cfg.Mongo.Database)
 
-	redisClient := redis.NewClient(cfg.Redis)
+	redisClient := redis.NewClient(redis.Config{
+		Addr:     cfg.Redis.Addr,
+		Password: cfg.Redis.Password,
+		DB:       cfg.Redis.DB,
+	})
 	defer func() {
 		if err := redisClient.Close(); err != nil {
 			log.Printf("failed to close redis: %v", err)
@@ -65,7 +81,10 @@ func main() {
 
 	// domain wiring
 	userRepo := user.NewPostgresRepo(pgPool)
-	userSvc := user.NewService(userRepo, authSvc.GenerateTokens)
+	lockoutSvc := user.NewLockoutService(redisClient)
+	userSvc := user.NewService(userRepo, func(ctx context.Context, userID int64, role string) (string, string, error) {
+		return authSvc.GenerateTokens(ctx, userID, role)
+	}, lockoutSvc)
 	userHandler := user.NewHandler(userSvc)
 
 	bookCoreRepo := book.NewPostgresRepo(pgPool)
@@ -75,14 +94,26 @@ func main() {
 	reviewSvc := review.NewService(reviewRepo)
 	bookSvc := book.NewService(bookCoreRepo, bookDetailRepo, bookCache, reviewSvc)
 	bookHandler := book.NewHandler(bookSvc)
+	bookAdminSvc := book.NewAdminService(bookCoreRepo, bookCache)
+	bookAdminHandler := book.NewAdminHandler(bookAdminSvc)
 
 	cartRepo := cart.NewPostgresRepo(pgPool)
 	cartSvc := cart.NewService(cartRepo, bookCoreRepo)
 	cartHandler := cart.NewHandler(cartSvc)
 
+	couponRepo := coupon.NewPostgresRepo(pgPool)
+	couponSvc := coupon.NewService(couponRepo)
+	couponAdminHandler := coupon.NewAdminHandler(couponSvc)
+
+	notificationSvc := notification.NewService()
+
 	orderRepo := order.NewPostgresRepo(pgPool)
-	orderSvc := order.NewService(pgPool, orderRepo, bookCoreRepo, cartRepo)
+	// Create adapter to match order.CouponService interface
+	couponAdapter := &order.CouponServiceAdapter{Svc: couponSvc}
+	orderSvc := order.NewService(pgPool, orderRepo, bookCoreRepo, cartRepo, couponAdapter, userRepo, notificationSvc)
 	orderHandler := order.NewHandler(orderSvc)
+	orderAdminSvc := order.NewAdminService(orderRepo, userRepo, notificationSvc)
+	orderAdminHandler := order.NewAdminHandler(orderAdminSvc)
 
 	// rate limiters
 	loginLimiter := ratelimit.NewLimiter(redisClient, "rl:login", 10, time.Minute)
@@ -95,9 +126,50 @@ func main() {
 	wishlistSvc := wishlist.NewService(wishlistRepo)
 	wishlistHandler := wishlist.NewHandler(wishlistSvc)
 
-	healthHandler := httpTransport.NewHealthHandler(pgPool, redisClient)
+	// Get version from build info or default
+	version := os.Getenv("APP_VERSION")
+	if version == "" {
+		version = "1.0.0-dev"
+	}
+	healthHandler := httpTransport.NewHealthHandler(pgPool, redisClient, version)
 
-	router := httpTransport.NewRouter(appLogger, jwtMgr, authHandler, healthHandler, userHandler, bookHandler, cartHandler, orderHandler, reviewHandler, wishlistHandler, loginLimiter)
+	analyticsRepo := analytics.NewPostgresRepo(pgPool)
+	analyticsCache := analytics.NewAnalyticsCache(redisClient, 30*time.Minute)
+	analyticsSvc := analytics.NewService(analyticsRepo, analyticsCache)
+	analyticsHandler := analytics.NewHandler(analyticsSvc)
+
+	paymentRepo := payment.NewPostgresRepo(pgPool)
+	paymentSvc := payment.NewService(paymentRepo)
+	paymentHandler := payment.NewHandler(paymentSvc)
+
+	inventorySvc := inventory.NewService(bookCoreRepo, notificationSvc)
+	inventoryHandler := inventory.NewHandler(inventorySvc)
+
+	// 2FA setup (after userRepo is created)
+	totpStore := auth.NewTOTPStore(pgPool)
+	totpSvc := auth.NewTOTPService(totpStore)
+	totpHandler := auth.NewTOTPHandler(totpSvc, &auth.UserServiceAdapter{
+		GetByIDFunc: func(ctx context.Context, userID int64) (*auth.UserInfo, error) {
+			u, err := userRepo.GetByID(ctx, userID)
+			if err != nil {
+				return nil, err
+			}
+			return &auth.UserInfo{
+				ID:    u.ID,
+				Email: u.Email,
+				Name:  u.Name,
+			}, nil
+		},
+	})
+
+	// Background jobs
+	scheduler := job.NewScheduler(appLogger)
+	scheduler.Register(job.NewCouponCleanupJob(pgPool, appLogger))
+	scheduler.Register(job.NewCacheWarmingJob(pgPool, appLogger))
+	scheduler.Register(job.NewAnalyticsRefreshJob(appLogger))
+	scheduler.Start(ctx)
+
+	router := httpTransport.NewRouter(cfg, appLogger, jwtMgr, authHandler, healthHandler, userHandler, bookHandler, bookAdminHandler, cartHandler, orderHandler, orderAdminHandler, reviewHandler, wishlistHandler, couponAdminHandler, analyticsHandler, paymentHandler, inventoryHandler, loginLimiter, totpHandler, redisClient)
 
 	srv := &http.Server{
 		Addr:    cfg.HTTP.Address,

@@ -19,18 +19,19 @@ func NewJWTManager(secret string, duration time.Duration) *JWTManager {
 	}
 }
 
-func (m *JWTManager) Generate(userID int64) (string, error) {
+func (m *JWTManager) Generate(userID int64, role string) (string, error) {
 	now := time.Now()
 	claims := jwt.MapClaims{
-		"sub": userID,
-		"exp": now.Add(m.duration).Unix(),
-		"iat": now.Unix(),
+		"sub":  userID,
+		"role": role,
+		"exp":  now.Add(m.duration).Unix(),
+		"iat":  now.Unix(),
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString([]byte(m.secret))
 }
 
-func (m *JWTManager) Verify(tokenStr string) (int64, error) {
+func (m *JWTManager) Verify(tokenStr string) (int64, string, error) {
 	token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (interface{}, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, errors.New("unexpected signing method")
@@ -38,20 +39,25 @@ func (m *JWTManager) Verify(tokenStr string) (int64, error) {
 		return []byte(m.secret), nil
 	})
 	if err != nil || !token.Valid {
-		return 0, errors.New("invalid token")
+		return 0, "", errors.New("invalid token")
 	}
 
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
-		return 0, errors.New("invalid claims")
+		return 0, "", errors.New("invalid claims")
 	}
 
 	sub, ok := claims["sub"].(float64)
 	if !ok {
-		return 0, errors.New("invalid subject")
+		return 0, "", errors.New("invalid subject")
 	}
 
-	return int64(sub), nil
+	role, _ := claims["role"].(string)
+	if role == "" {
+		role = "user" // default
+	}
+
+	return int64(sub), role, nil
 }
 
 

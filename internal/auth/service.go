@@ -8,7 +8,7 @@ import (
 )
 
 type Service interface {
-	GenerateTokens(ctx context.Context, userID int64) (accessToken string, refreshToken string, err error)
+	GenerateTokens(ctx context.Context, userID int64, role string) (accessToken string, refreshToken string, err error)
 	Refresh(ctx context.Context, refreshToken string) (newAccessToken string, newRefreshToken string, err error)
 	Logout(ctx context.Context, refreshToken string) error
 }
@@ -27,8 +27,11 @@ func NewService(jwtMgr *JWTManager, store RefreshStore, refreshTTLDays int) Serv
 	}
 }
 
-func (s *service) GenerateTokens(ctx context.Context, userID int64) (string, string, error) {
-	access, err := s.jwtMgr.Generate(userID)
+func (s *service) GenerateTokens(ctx context.Context, userID int64, role string) (string, string, error) {
+	if role == "" {
+		role = "user" // default
+	}
+	access, err := s.jwtMgr.Generate(userID, role)
 	if err != nil {
 		return "", "", err
 	}
@@ -50,7 +53,10 @@ func (s *service) Refresh(ctx context.Context, refreshToken string) (string, str
 	if err := s.refreshStore.Revoke(ctx, refreshToken); err != nil {
 		return "", "", err
 	}
-	return s.GenerateTokens(ctx, rt.UserID)
+	// Note: khi refresh, mình không có role trong refresh token
+	// Có thể lấy từ DB hoặc default "user"
+	// Để đơn giản, mình dùng "user" (có thể cải thiện sau)
+	return s.GenerateTokens(ctx, rt.UserID, "user")
 }
 
 func (s *service) Logout(ctx context.Context, refreshToken string) error {

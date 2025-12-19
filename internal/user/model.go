@@ -7,6 +7,7 @@ type User struct {
 	Email        string    `json:"email"`
 	PasswordHash string    `json:"-"`
 	Name         string    `json:"name"`
+	Role         string    `json:"role"` // "user" or "admin"
 	CreatedAt    time.Time `json:"created_at"`
 }
 
